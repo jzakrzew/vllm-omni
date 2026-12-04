@@ -22,6 +22,12 @@ This page is the client and deployment reference. The
 has the weight download, a deployment file, the offline and serving commands
 and the validation results.
 
+During continuation, inference retains all observed clean context but denoises
+only the current video/action chunk. Historical noisy predictions cannot affect
+the current chunk under the attention masks and are omitted. The current chunk
+keeps its full-window rotary positions, chunk embedding and initial random
+noise; changing the context depth still changes that noise as before.
+
 The pipeline loads a local checkpoint directory. It reads `Wan2.2_VAE.pth`
 and `text_encoder/` from inside that directory unless
 `model_config.vae_weights` and `model_config.text_encoder` point elsewhere.

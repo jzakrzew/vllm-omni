@@ -5,10 +5,10 @@
 
 Noising is ``x_t = (1 - t) * x0 + t * eps`` and the model predicts the velocity
 ``v = eps - x0``; one Euler step is ``x + (t_next - t_cur) * v`` with a negative
-step. The window of the chunk at context depth ``d`` holds ``d + 1`` chunks: the
-clean copies of the ``d`` context chunks and ``d + 1`` noised chunks at one
-shared time ``t``. Each step makes one backbone call on the whole window and one
-expert call on its taps. Only the last chunk is returned.
+step. At context depth ``d``, the window holds ``d`` observed clean chunks and
+the current noised chunk. Historical noised chunks cannot influence the current
+prediction under the chunk-causal masks and are omitted. Positions, chunk
+embeddings and initial noise retain their original full-window identities.
 """
 
 from __future__ import annotations
@@ -146,7 +146,7 @@ class Praxis1Transformer(nn.Module):
         seed: int,
         settings: SamplerSettings,
     ) -> tuple[Tensor, Tensor]:
-        """Denoise the window of the chunk at depth ``d = len(cleans)`` jointly.
+        """Denoise the current video/action chunk with ``d = len(cleans)`` observed chunks.
 
         ``text`` is ``(1, S, C_text)``; ``text_uncond`` is the encoded blank
         caption, required when guidance is on. ``anchor`` is ``(1, C, 1, h, w)``
@@ -171,20 +171,23 @@ class Praxis1Transformer(nn.Module):
         a_dim = int(self.config["action_expert"]["action_patch_dim"])
         c, h, w = anchor.shape[1], anchor.shape[3], anchor.shape[4]
 
-        xv = seeded_normal((1, c, kk * lat, h, w), seed, VIDEO_SALT).to(dev)
-        xa = seeded_normal((kk * lat, a_dim), seed, ACTION_SALT).to(dev)
+        # Preserve the original CPU draw shapes before selecting the current chunk.
+        xv = seeded_normal((1, c, kk * lat, h, w), seed, VIDEO_SALT)[:, :, d * lat :].to(dev)
+        xa = seeded_normal((kk * lat, a_dim), seed, ACTION_SALT)[d * lat :].to(dev)
         ts = window_time_grid(settings.num_steps, settings.t_shift)
         anchor_m = anchor.to(dev, md)
         clean = torch.cat([z.to(dev, md) for z in cleans], dim=2) if d else None
-        pro = pro.to(dev, torch.float32)
+        pro = pro[:, -1:].to(dev, torch.float32)
         text_c = text.to(dev, md)
         text_u = None if text_uncond is None else text_uncond.to(dev, md)
 
         def velocity(
             text_in: Tensor, x_v: Tensor, x_a: Tensor, t_cur: float, decode: bool, predict_actions: bool = True
         ) -> tuple[Tensor | None, Tensor | None]:
-            t_trunk = torch.full((1, kk), t_cur, dtype=md, device=dev)
-            out = self.backbone.forward_chunk_causal(text_in, anchor_m, clean, x_v.to(md), t_trunk, decode=decode)
+            t_trunk = torch.full((1, 1), t_cur, dtype=md, device=dev)
+            out = self.backbone.forward_chunk_causal(
+                text_in, anchor_m, clean, x_v.to(md), t_trunk, decode=decode, chunk_offset=d
+            )
             v = None if out.velocity is None else out.velocity.float()
             if not predict_actions:
                 return v, None
@@ -196,12 +199,13 @@ class Praxis1Transformer(nn.Module):
                 taps.rope_ids,
                 noised_span=taps.noised_span,
                 clean_span=taps.clean_span,
-                n_chunks=kk,
+                n_chunks=1,
                 frames_per_chunk=taps.frames_per_chunk,
                 tokens_per_frame=taps.tokens_per_frame,
                 noised_actions=x_a[None],
-                action_t_per_chunk=torch.full((1, kk), t_cur, device=dev),
+                action_t_per_chunk=torch.full((1, 1), t_cur, device=dev),
                 proprio_per_chunk=pro,
+                chunk_offset=d,
             ).float()[0]
             return v, a
 
@@ -222,4 +226,4 @@ class Praxis1Transformer(nn.Module):
             dt = t_next - t_cur
             xv = xv + dt * v
             xa = xa + dt * a
-        return xv[:, :, d * lat :].contiguous(), xa[d * lat :].contiguous()[None]
+        return xv.contiguous(), xa.contiguous()[None]

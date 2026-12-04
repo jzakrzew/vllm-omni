@@ -15,8 +15,9 @@ from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.tokenization_utils_base import BatchEncoding
 
 from vllm_omni.diffusion.models.praxis1 import layers, pipeline_praxis1, processing
+from vllm_omni.diffusion.models.praxis1 import praxis1_transformer as sampler_module
 from vllm_omni.diffusion.models.praxis1.action_expert import trunk_masks
-from vllm_omni.diffusion.models.praxis1.backbone import observed_context_mask
+from vllm_omni.diffusion.models.praxis1.backbone import chunk_causal_positions, observed_context_mask
 from vllm_omni.diffusion.models.praxis1.configuration_praxis1 import _REQUIRED_VALUES, CheckpointError, validate_config
 from vllm_omni.diffusion.models.praxis1.pipeline_praxis1 import Praxis1Pipeline
 from vllm_omni.diffusion.models.praxis1.praxis1_transformer import (
@@ -195,6 +196,57 @@ def test_block_mask_matches_dense_rule():
     torch.testing.assert_close(block.mask_mod(None, None, qi, ki), mask.dense[0, 0])
 
 
+@pytest.mark.parametrize("depth", range(4))
+@pytest.mark.parametrize("include_noised", [False, True])
+def test_current_chunk_masks_and_positions_match_full_window(depth, include_noised):
+    """Removing historical noisy tokens must preserve every retained visibility edge and position."""
+    chunk, globals_, tpf, future = 6, 3, 2, 2
+    frames, clean = (depth + 1) * chunk, depth * chunk
+    device = torch.device("cpu")
+    full = observed_context_mask(globals_, frames, clean, tpf, chunk, device).dense[0, 0]
+    retained = torch.cat([torch.arange(globals_), torch.arange(globals_ + clean * tpf, full.shape[0])])
+    removed = torch.arange(globals_, globals_ + clean * tpf)
+    assert not full[retained][:, removed].any()
+    compact = observed_context_mask(globals_, chunk, clean, tpf, chunk, device, chunk_offset=depth).dense[0, 0]
+    torch.testing.assert_close(compact, full[retained][:, retained])
+    full_pos = chunk_causal_positions(1, (1, 1), 1, (frames, 1, tpf), clean)
+    compact_pos = chunk_causal_positions(1, (1, 1), 1, (chunk, 1, tpf), clean, noised_frame_offset=clean)
+    torch.testing.assert_close(compact_pos, full_pos[retained])
+
+    def expert_masks(noised, offset):
+        return trunk_masks(
+            num_action_tokens=noised,
+            num_future_per_chunk=future,
+            chunk_size=chunk,
+            num_clean_frames=clean,
+            num_noised_frames=noised,
+            tokens_per_frame=tpf,
+            window_size=clean + frames,
+            num_global_tokens=globals_,
+            device=device,
+            include_noised=include_noised,
+            chunk_offset=offset,
+        )
+
+    cross, self_ = [mask.dense[0, 0] for mask in expert_masks(frames, 0)]
+    compact_cross, compact_self = [mask.dense[0, 0] for mask in expert_masks(chunk, depth)]
+    queries = torch.cat(
+        [
+            torch.tensor([depth]),
+            torch.arange(depth + 1 + depth * future, (depth + 1) * (1 + future)),
+            torch.arange(cross.shape[0] - chunk, cross.shape[0]),
+        ]
+    )
+    keys = torch.cat([torch.arange(globals_ + clean * tpf), torch.arange(cross.shape[1] - chunk * tpf, cross.shape[1])])
+    removed_keys = torch.arange(globals_ + clean * tpf, cross.shape[1] - chunk * tpf)
+    removed_queries = torch.ones(self_.shape[0], dtype=torch.bool)
+    removed_queries[queries] = False
+    assert not cross[queries][:, removed_keys].any()
+    assert not self_[queries][:, removed_queries].any()
+    torch.testing.assert_close(compact_cross, cross[queries][:, keys])
+    torch.testing.assert_close(compact_self, self_[queries][:, queries])
+
+
 def test_rotary_table_and_adapter():
     positions = torch.tensor([[0, 15, 16, 1000031]])
     angles = positions[..., None] * torch.tensor([1, 26000000**-0.5, 0, 0], dtype=torch.float64)
@@ -243,6 +295,45 @@ def test_sampler_noise_grid_and_guidance():
         with pytest.raises(ValueError, match="t_shift"):
             SamplerSettings(t_shift=shift)
     assert not SamplerSettings(cfg_scale=1.0, cfg_video_scale=1.0).guided and SamplerSettings().guided
+
+
+@pytest.mark.parametrize("depth", range(4))
+def test_sampler_denoises_only_current_chunk_and_keeps_full_window_noise(monkeypatch, depth):
+    """Guard pruning and RNG identity at the sampler's backbone/expert boundaries."""
+    lat, channels, action_dim = 6, 2, 40
+    anchor = torch.zeros(1, channels, 1, 2, 2)
+    taps = Mock(frames_per_chunk=lat, tokens_per_frame=4)
+    backbone = Mock(encoder=Mock(registers=anchor))
+    backbone.forward_chunk_causal.side_effect = lambda _text, _anchor, _clean, noised, _time, **_kw: Mock(
+        velocity=torch.zeros_like(noised), taps=taps
+    )
+    expert = Mock(side_effect=lambda _expert, _taps, _embeddings, _rope, **kw: torch.zeros_like(kw["noised_actions"]))
+    monkeypatch.setattr(sampler_module, "run_expert_on_taps", expert)
+    model = Praxis1Transformer(
+        backbone,
+        nn.Identity(),
+        {"chunking": {"latents_per_chunk": lat, "n_chunks": 4}, "action_expert": {"action_patch_dim": action_dim}},
+    )
+    proprio = torch.arange(depth + 1).view(1, -1, 1).float()
+    video, actions = model.sample_window_joint(
+        torch.zeros(1, 1, 2),
+        None,
+        anchor,
+        [torch.zeros(1, channels, lat, 2, 2) for _ in range(depth)],
+        proprio,
+        seed=7,
+        settings=SamplerSettings(num_steps=2, cfg_video_scale=1),
+    )
+    for call in backbone.forward_chunk_causal.call_args_list:
+        assert call.args[3].shape[2] == lat
+        assert call.kwargs["chunk_offset"] == depth
+    for call in expert.call_args_list:
+        assert call.kwargs["n_chunks"] == 1 and call.kwargs["chunk_offset"] == depth
+        torch.testing.assert_close(call.kwargs["proprio_per_chunk"], proprio[:, -1:])
+    expected_video = seeded_normal((1, channels, (depth + 1) * lat, 2, 2), 7, 0)[:, :, depth * lat :]
+    expected_actions = seeded_normal(((depth + 1) * lat, action_dim), 7, 1)[depth * lat :][None]
+    torch.testing.assert_close(video, expected_video, rtol=0, atol=0)
+    torch.testing.assert_close(actions, expected_actions, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("missing_shard", [None, "k", "b"])

@@ -76,22 +76,27 @@ def trunk_masks(
     num_global_tokens: int,
     device: torch.device,
     include_noised: bool = True,
+    chunk_offset: int = 0,
 ) -> tuple[SparseMask, SparseMask]:
     """Cross mask (expert tokens over global + video tokens) and self mask (within a chunk).
 
     An expert token of chunk ``c`` sees every global token, the clean frames
     within ``window_size`` frames before its chunk start and, unless
     ``clean_only_conditioning``, the noised tokens of its own chunk.
+    ``chunk_offset`` preserves chunk indices after removing historical queries
+    and noised keys. Incomplete observed history raises ``ValueError``.
     """
-    if num_clean_frames != num_noised_frames - chunk_size:
+    if chunk_offset < 0 or num_clean_frames != num_noised_frames + (chunk_offset - 1) * chunk_size:
         raise ValueError("Praxis requires complete observed chunks before the current chunk")
-    chunks = _chunk_of_query(num_action_tokens, num_future_per_chunk, chunk_size, device)
+    chunks = _chunk_of_query(num_action_tokens, num_future_per_chunk, chunk_size, device) + chunk_offset
     q_len = chunks.numel()
     k_len = num_global_tokens + (num_clean_frames + num_noised_frames) * tokens_per_frame
     q_chunk = pad_tags(chunks, q_len)
     q_start = pad_tags(chunks * chunk_size, q_len)
     clean_frames = torch.arange(num_clean_frames, device=device).repeat_interleave(tokens_per_frame)
-    noised_frames = torch.arange(num_noised_frames, device=device).repeat_interleave(tokens_per_frame)
+    noised_frames = (torch.arange(num_noised_frames, device=device) + chunk_offset * chunk_size).repeat_interleave(
+        tokens_per_frame
+    )
     globals_ = torch.zeros(num_global_tokens, device=device, dtype=torch.int32)
     k_kind = pad_tags(torch.cat([globals_, torch.ones_like(clean_frames), torch.full_like(noised_frames, 2)]), k_len)
     k_frame = pad_tags(torch.cat([globals_, clean_frames, noised_frames]), k_len)
@@ -233,8 +238,9 @@ class ActionExpert(nn.Module):
         action_timesteps: Tensor,
         proprio_latents: Tensor | None,
         chunk_size: int,
+        chunk_offset: int = 0,
     ) -> tuple[Tensor, Tensor]:
-        """Build proprio/future/action query tokens and their time conditioning."""
+        """Build query tokens using original chunk embeddings from ``chunk_offset``."""
         b, t_lat, _ = noised_action_latents.shape
         if b != 1:
             raise ValueError(f"the trunk-rope layout runs one sample, got {b}")
@@ -247,12 +253,15 @@ class ActionExpert(nn.Module):
                 raise ValueError(f"action_timesteps has {action_timesteps.shape[1]} entries for {t_lat} action tokens")
             a_t = action_timesteps
         act = self.action_encoder(noised_action_latents, a_t)
-        if num_chunks > self.future_chunk_embed.num_embeddings:
+        if chunk_offset < 0 or chunk_offset + num_chunks > self.future_chunk_embed.num_embeddings:
             raise ValueError(
-                f"{num_chunks} chunks exceed the {self.future_chunk_embed.num_embeddings} chunk embeddings"
+                f"{num_chunks} chunks at offset {chunk_offset} exceed the "
+                f"{self.future_chunk_embed.num_embeddings} chunk embeddings"
             )
         fut = self.future_tokens[None, None].expand(b, num_chunks, -1, -1)
-        fut = fut + self.future_chunk_embed.weight[:num_chunks][None, :, None, :].to(fut.dtype)
+        fut = fut + self.future_chunk_embed.weight[chunk_offset : chunk_offset + num_chunks][None, :, None, :].to(
+            fut.dtype
+        )
         fut = fut.reshape(b, num_chunks * self.num_future_per_chunk, self.dim)
         prop = self.proprio_token[None].expand(b, num_chunks, -1).to(act.dtype)
         if self.embed_proprio is not None and proprio_latents is not None:
@@ -285,13 +294,16 @@ class ActionExpert(nn.Module):
         num_noised_frames: int,
         tokens_per_frame: int,
         window_size: int,
+        chunk_offset: int = 0,
     ) -> Tensor:
-        """Predict the action velocity ``(1, T, action_patch_dim)``."""
+        """Predict action velocity for retained chunks starting at ``chunk_offset``."""
         if len(trunk_features) != self.num_cross_layers:
             raise ValueError(f"expected {self.num_cross_layers} taps, got {len(trunk_features)}")
         b, t_lat, _ = noised_action_latents.shape
         device = noised_action_latents.device
-        x, cond = self._prepare_queries(noised_action_latents, action_timesteps, proprio_latents, chunk_size)
+        x, cond = self._prepare_queries(
+            noised_action_latents, action_timesteps, proprio_latents, chunk_size, chunk_offset
+        )
         num_global = 0 if global_tokens is None else global_tokens.shape[1]
         key = (
             t_lat,
@@ -302,6 +314,7 @@ class ActionExpert(nn.Module):
             window_size,
             num_global,
             str(device),
+            chunk_offset,
         )
         masks = self._masks.get(
             key,
@@ -316,6 +329,7 @@ class ActionExpert(nn.Module):
                 num_global_tokens=num_global,
                 device=device,
                 include_noised=not self.clean_only_conditioning,
+                chunk_offset=chunk_offset,
             ),
         )
         assert isinstance(masks, tuple)
@@ -362,11 +376,12 @@ def run_expert_on_taps(
     noised_actions: Tensor,
     action_t_per_chunk: Tensor,
     proprio_per_chunk: Tensor,
+    chunk_offset: int = 0,
 ) -> Tensor:
-    """Run the expert on the taps of one chunk-causal encoder forward."""
+    """Run the expert on retained encoder taps, preserving the original ``chunk_offset``."""
     device, dtype = embeddings.device, embeddings.dtype
     n_noised = frames_per_chunk * n_chunks
-    n_clean = frames_per_chunk * (n_chunks - 1)
+    n_clean = frames_per_chunk * (chunk_offset + n_chunks - 1)
     # The encoder packs [registers, anchor, text] contiguously before the noised span.
     n_global = noised_span[0]
 
@@ -386,4 +401,5 @@ def run_expert_on_taps(
         num_noised_frames=n_noised,
         tokens_per_frame=tokens_per_frame,
         window_size=n_clean + n_noised,
+        chunk_offset=chunk_offset,
     )

@@ -166,6 +166,18 @@ Selection is automatic. Matching BF16 inputs use fusion, which can normalize
 the sum before BF16 rounding; this policy does not enforce the native rounding
 boundary for that case. Calls without a residual still use `npu_rms_norm`.
 
+## Praxis-1 current-chunk sampling
+
+Praxis-1's chunk-causal sampler denoises only the current noisy video/action
+chunk while retaining observed clean history. Historical noisy chunks have no
+attention path to the returned chunk. Omitting them must preserve the current
+chunk's full-window rotary positions in both backbone towers, action-expert
+chunk embedding, and initial CPU-generated noise. Clean-history masks retain
+their original chunk indices. Validate against full-window sampling at every
+supported context depth, for both embodiments and guidance branches.
+Token-count changes can change BF16 kernel rounding; check FP32 parity and
+BF16 action and video error separately.
+
 ## Weight reloading
 
 Pipelines that support live RL weight updates opt in with

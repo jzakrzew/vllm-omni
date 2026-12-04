@@ -3,11 +3,16 @@
 """Weight-free GPU checks of the Praxis-1 transformer: block-sparse and dense attention agree."""
 
 import os
+from functools import partial
 
 import pytest
 import torch
+from torch import Tensor
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.diffusion.models.praxis1.action_expert import run_expert_on_taps
+from vllm_omni.diffusion.models.praxis1.praxis1_transformer import guidance_combine, seeded_normal, window_time_grid
+from vllm_omni.model_extras.praxis1 import SamplerSettings
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [
@@ -21,7 +26,7 @@ TEXT, VIDEO = "TextEncodingTensor", "VideoTensor"
 TINY_HW = (2, 4)
 
 
-def tiny_config() -> dict:
+def tiny_config(action_dim: int = 10) -> dict:
     """A Praxis-1 transformer config with small dimensions; MoE sizes are multiples of 8."""
     backbone = {
         "dim": 64,
@@ -51,8 +56,8 @@ def tiny_config() -> dict:
         "num_heads": 1,
         "head_dim": 64,
         "trunk_dim": 64,
-        "action_patch_dim": 40,
-        "proprio_patch_dim": 10,
+        "action_patch_dim": 4 * action_dim,
+        "proprio_patch_dim": action_dim,
         "num_future_per_chunk": 2,
         "max_chunks": 16,
         "tap_norm": True,
@@ -88,17 +93,27 @@ def vllm_runtime():
     cleanup_dist_env_and_memory()
 
 
-def build_transformer(attention_impl: str, dtype: torch.dtype, seed: int = 0):
-    """Build a randomly initialized tiny model; each model owns the vLLM config its MoE layers register in."""
-    from vllm.config import VllmConfig, set_current_vllm_config
+def build_transformer(attention_impl: str, dtype: torch.dtype, seed: int = 0, action_dim: int = 10):
+    """Build a tiny model with portable dense SDPA and the MoE backend targeted by the tile fixture."""
+    from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
     from vllm.utils.torch_utils import set_default_torch_dtype
 
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, OmniDiffusionConfig
     from vllm_omni.diffusion.models.praxis1.praxis1_transformer import Praxis1Transformer
 
     device = torch.device("cuda")
-    vllm_config = VllmConfig()
-    with set_current_vllm_config(vllm_config), torch.device(device), set_default_torch_dtype(dtype):
-        model = Praxis1Transformer.from_config(tiny_config(), attention_impl).eval().requires_grad_(False)
+    vllm_config = VllmConfig(kernel_config=KernelConfig(moe_backend="triton"))
+    diffusion_config = OmniDiffusionConfig(
+        dtype=dtype, diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA"))
+    )
+    with (
+        set_current_vllm_config(vllm_config),
+        set_current_diffusion_config(diffusion_config),
+        torch.device(device),
+        set_default_torch_dtype(dtype),
+    ):
+        model = Praxis1Transformer.from_config(tiny_config(action_dim), attention_impl).eval().requires_grad_(False)
     generator = torch.Generator(device="cpu").manual_seed(seed)
     with torch.no_grad():
         for parameter in model.parameters():
@@ -116,7 +131,7 @@ def build_transformer(attention_impl: str, dtype: torch.dtype, seed: int = 0):
     return model, vllm_config
 
 
-def sample(model, vllm_config, depth: int, settings):
+def sample(model, vllm_config, depth: int, settings, sampler=None):
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
 
@@ -129,9 +144,11 @@ def sample(model, vllm_config, depth: int, settings):
 
     text, uncond, anchor = randn(1, 5, 32), randn(1, 3, 32), randn(1, 192, 1, h, w)
     cleans = [randn(1, 192, 6, h, w) for _ in range(depth)]
-    proprio = torch.randn(1, depth + 1, 10, generator=generator).to(device)
+    proprio = torch.randn(1, depth + 1, model.config["action_expert"]["proprio_patch_dim"], generator=generator).to(
+        device
+    )
     with set_current_vllm_config(vllm_config), set_forward_context(None, vllm_config):
-        return model.sample_window_joint(text, uncond, anchor, cleans, proprio, seed=7, settings=settings)
+        return (sampler or model.sample_window_joint)(text, uncond, anchor, cleans, proprio, seed=7, settings=settings)
 
 
 @pytest.fixture
@@ -176,3 +193,127 @@ def test_bf16_sampler_runs_every_context_depth(vllm_runtime):
         assert torch.isfinite(video).all() and torch.isfinite(actions).all()
     with pytest.raises(ValueError, match="depth"):
         sample(model, config, 4, SamplerSettings(num_steps=1, cfg_video_scale=1.0))
+
+
+@torch.no_grad()
+def sample_full_window_reference(
+    self,
+    text: Tensor,
+    text_uncond: Tensor | None,
+    anchor: Tensor,
+    cleans: list[Tensor],
+    proprio_all: Tensor,
+    seed: int,
+    settings: SamplerSettings,
+) -> tuple[Tensor, Tensor]:
+    """Original full-window sampler retained as an independent pruning regression oracle."""
+    guided = settings.guided
+    if guided and text_uncond is None:
+        raise ValueError("text guidance needs the encoded blank caption")
+    dev, md = (self.device, self.dtype)
+    lat = int(self.config["chunking"]["latents_per_chunk"])
+    max_chunks = int(self.config["chunking"]["n_chunks"])
+    d = len(cleans)
+    kk = d + 1
+    if kk > max_chunks:
+        raise ValueError(f"depth {d} is out of range for {max_chunks} chunks")
+    pro = proprio_all if proprio_all.ndim == 3 else proprio_all[None]
+    if pro.shape[:2] != (1, kk):
+        raise ValueError(f"proprio_all {tuple(pro.shape)} for {kk} chunks")
+    a_dim = int(self.config["action_expert"]["action_patch_dim"])
+    c, h, w = (anchor.shape[1], anchor.shape[3], anchor.shape[4])
+    xv = seeded_normal((1, c, kk * lat, h, w), seed, 0).to(dev)
+    xa = seeded_normal((kk * lat, a_dim), seed, 1).to(dev)
+    ts = window_time_grid(settings.num_steps, settings.t_shift)
+    anchor_m = anchor.to(dev, md)
+    clean = torch.cat([z.to(dev, md) for z in cleans], dim=2) if d else None
+    pro = pro.to(dev, torch.float32)
+    text_c = text.to(dev, md)
+    text_u = None if text_uncond is None else text_uncond.to(dev, md)
+
+    def velocity(
+        text_in: Tensor, x_v: Tensor, x_a: Tensor, t_cur: float, decode: bool, predict_actions: bool = True
+    ) -> tuple[Tensor | None, Tensor | None]:
+        t_trunk = torch.full((1, kk), t_cur, dtype=md, device=dev)
+        out = self.backbone.forward_chunk_causal(text_in, anchor_m, clean, x_v.to(md), t_trunk, decode=decode)
+        v = None if out.velocity is None else out.velocity.float()
+        if not predict_actions:
+            return (v, None)
+        taps = out.taps
+        a = run_expert_on_taps(
+            self.action_expert,
+            taps.taps,
+            taps.embeddings,
+            taps.rope_ids,
+            noised_span=taps.noised_span,
+            clean_span=taps.clean_span,
+            n_chunks=kk,
+            frames_per_chunk=taps.frames_per_chunk,
+            tokens_per_frame=taps.tokens_per_frame,
+            noised_actions=x_a[None],
+            action_t_per_chunk=torch.full((1, kk), t_cur, device=dev),
+            proprio_per_chunk=pro,
+        ).float()[0]
+        return (v, a)
+
+    decode_uncond = float(settings.cfg_video_scale) != 1.0
+    actions_uncond = float(settings.cfg_scale) != 1.0
+    for step in range(settings.num_steps):
+        t_cur, t_next = (ts[step], ts[step + 1])
+        v, a = velocity(text_c, xv, xa, t_cur, True)
+        assert v is not None and a is not None
+        if guided:
+            assert text_u is not None
+            v_u, a_u = velocity(text_u, xv, xa, t_cur, decode_uncond, actions_uncond)
+            if v_u is not None:
+                v = guidance_combine(v, v_u, settings.cfg_video_scale)
+            if a_u is not None:
+                a = guidance_combine(a, a_u, settings.cfg_scale)
+        dt = t_next - t_cur
+        xv = xv + dt * v
+        xa = xa + dt * a
+    return (xv[:, :, d * lat :].contiguous(), xa[d * lat :].contiguous()[None])
+
+
+@pytest.mark.parametrize("depth", range(4))
+@pytest.mark.parametrize("action_dim", [10, 20], ids=["droid", "yam"])
+@pytest.mark.parametrize("cfg", [(1.0, 1.0), (1.0, 4.0), (2.0, 1.0), (2.0, 4.0)])
+def test_current_chunk_sampler_matches_full_window(
+    vllm_runtime, float32_moe_tiles, monkeypatch, depth, action_dim, cfg
+):
+    """Compare full production forwards and assert that only one noisy chunk is processed."""
+    model, config = build_transformer("backend", torch.float32, action_dim=action_dim)
+    settings = SamplerSettings(num_steps=2, cfg_scale=cfg[0], cfg_video_scale=cfg[1])
+    expected = sample(model, config, depth, settings, sampler=partial(sample_full_window_reference, model))
+    noised_frames = []
+    original = model.backbone.forward_chunk_causal
+
+    def record_forward(text, anchor, clean, noised, timesteps, **kwargs):
+        noised_frames.append(noised.shape[2])
+        return original(text, anchor, clean, noised, timesteps, **kwargs)
+
+    monkeypatch.setattr(model.backbone, "forward_chunk_causal", record_forward)
+    actual = sample(model, config, depth, settings)
+    assert noised_frames and set(noised_frames) == {6}
+    torch.testing.assert_close(actual[0], expected[0], rtol=1e-4, atol=2e-4)
+    torch.testing.assert_close(actual[1], expected[1], rtol=1e-4, atol=1e-5)
+
+
+@pytest.mark.parametrize("depth", range(4))
+@pytest.mark.parametrize("action_dim", [10, 20], ids=["droid", "yam"])
+def test_bf16_current_chunk_sampler_matches_full_window(vllm_runtime, depth, action_dim):
+    """Exercise BF16 sparse kernels and random MoE routing against the original sampler."""
+    model, config = build_transformer("flex", torch.bfloat16, action_dim=action_dim)
+    settings = SamplerSettings(num_steps=2)
+    expected = sample(model, config, depth, settings, sampler=partial(sample_full_window_reference, model))
+    actual = sample(model, config, depth, settings)
+    if depth == 0:
+        for result, reference in zip(actual, expected):
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    else:
+        # Changing token counts changes BF16 kernel rounding, including MoE routing.
+        # Video outliers also occur between the original sampler's attention
+        # backends; bound aggregate latent error and individual action coordinates.
+        assert torch.isfinite(actual[0]).all()
+        assert (actual[0] - expected[0]).square().mean().sqrt() < 2e-2
+        torch.testing.assert_close(actual[1], expected[1], rtol=1e-2, atol=2e-2)

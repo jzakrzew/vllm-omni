@@ -3,9 +3,9 @@
 # Architecture adapted from https://github.com/runwayml/praxis-1-oss (Praxis-1).
 """Two-tower video backbone of the chunk-causal window.
 
-The encoder sees ``[registers, anchor frame, text, K noised chunks, K - 1 clean
-chunks]`` and returns per-token conditioning plus the taps the action expert
-reads. The decoder denoises the noised chunks under that conditioning.
+The encoder sees registers, an anchor frame, text, the current noised chunk
+and observed clean history. It returns per-token conditioning and action-expert
+taps. Chunk offsets preserve positions when historical noised chunks are omitted.
 """
 
 from __future__ import annotations
@@ -69,14 +69,17 @@ def chunk_causal_positions(
     num_text: int,
     noised_thw: tuple[int, int, int],
     num_clean_frames: int,
+    noised_frame_offset: int = 0,
 ) -> Tensor:
-    """Return the encoder rotary positions of the chunk-causal layout."""
+    """Return encoder positions, preserving the original ``noised_frame_offset``.
+
+    Clean frames always start at the beginning of the observed window.
+    """
     regs = torch.zeros(num_registers, dtype=torch.int64)
     anchor = video_positions(1, *anchor_hw, start=0)
     text = torch.arange(1, num_text + 1) + FRAME_STRIDE
-    noised = video_positions(*noised_thw, start=2 * FRAME_STRIDE)
-    tokens_per_frame = noised_thw[1] * noised_thw[2]
-    clean = noised[: num_clean_frames * tokens_per_frame]
+    noised = video_positions(*noised_thw, start=(2 + noised_frame_offset) * FRAME_STRIDE)
+    clean = video_positions(num_clean_frames, *noised_thw[1:], start=2 * FRAME_STRIDE)
     return torch.cat([regs, anchor, text, noised, clean])
 
 
@@ -103,13 +106,20 @@ def patch(x: Tensor, patch: tuple[int, int]) -> Tensor:
 
 
 def observed_context_mask(
-    globals_: int, noised: int, clean: int, tokens_per_frame: int, chunk_size: int, device: torch.device
+    globals_: int,
+    noised: int,
+    clean: int,
+    tokens_per_frame: int,
+    chunk_size: int,
+    device: torch.device,
+    chunk_offset: int = 0,
 ) -> SparseMask:
     """Visibility of the ``[global, noised video, clean video]`` token layout.
 
     Global tokens are visible to everyone and see only each other. A noised
     chunk sees itself and the clean chunks before it; a clean chunk sees the
-    clean chunks up to and including itself.
+    clean chunks up to and including itself. ``chunk_offset`` is the original
+    index of the first retained noised chunk; clean chunk indices start at zero.
     """
     length = globals_ + (noised + clean) * tokens_per_frame
     kind = pad_tags(
@@ -126,7 +136,8 @@ def observed_context_mask(
         torch.cat(
             [
                 torch.full((globals_,), -1, dtype=torch.int32),
-                torch.arange(noised, dtype=torch.int32).repeat_interleave(tokens_per_frame) // chunk_size,
+                torch.arange(noised, dtype=torch.int32).repeat_interleave(tokens_per_frame) // chunk_size
+                + chunk_offset,
                 torch.arange(clean, dtype=torch.int32).repeat_interleave(tokens_per_frame) // chunk_size,
             ]
         ),
@@ -183,16 +194,24 @@ class EncoderTower(nn.Module):
         clean: Tensor | None,
         noised: Tensor,
         timesteps: Tensor,
+        chunk_offset: int = 0,
     ) -> tuple[Tensor, TapFeatures]:
-        """Encode a chunk-causal window of K chunks."""
+        """Encode K noised chunks starting at the original ``chunk_offset``.
+
+        Require ``chunk_offset + K - 1`` complete observed clean chunks;
+        incompatible history lengths raise ``ValueError``.
+        """
         kk = int(timesteps.shape[1])
         frames, height, width = (int(d) for d in noised.shape[2:])
         if frames % kk:
             raise ValueError(f"{frames} noised frames do not split into {kk} chunks")
         chunk = frames // kk
         n_clean_frames = 0 if clean is None else int(clean.shape[2])
-        if n_clean_frames != (kk - 1) * chunk:
-            raise ValueError(f"{kk} chunks need {(kk - 1) * chunk} clean frames, got {n_clean_frames}")
+        expected_clean = (chunk_offset + kk - 1) * chunk
+        if chunk_offset < 0 or n_clean_frames != expected_clean:
+            raise ValueError(
+                f"{kk} chunks at offset {chunk_offset} need {expected_clean} clean frames, got {n_clean_frames}"
+            )
         tpf = height * width
         anchor_tok = self.input_projections[VIDEO](anchor).flatten(1, -2)
         text_tok = self.input_projections[TEXT](text)
@@ -202,19 +221,25 @@ class EncoderTower(nn.Module):
         parts = [self.registers, anchor_tok, text_tok, noised_tok]
         if clean is not None:
             clean_tok = self.input_projections[VIDEO](clean).flatten(1, -2)
-            t_clean = self.t_embedding(torch.zeros_like(timesteps))
-            parts.append(self._chunk_modulate(clean_tok, t_clean, [chunk * tpf] * (kk - 1)))
+            clean_chunks = n_clean_frames // chunk
+            t_clean = self.t_embedding(timesteps.new_zeros((timesteps.shape[0], clean_chunks)))
+            parts.append(self._chunk_modulate(clean_tok, t_clean, [chunk * tpf] * clean_chunks))
         x = torch.cat(parts, dim=1)
         n_reg, n_anchor, n_text = self.registers.size(1), anchor_tok.size(1), text_tok.size(1)
         n_noised, n_clean = frames * tpf, n_clean_frames * tpf
         n_global = n_reg + n_anchor + n_text
         positions = chunk_causal_positions(
-            n_reg, (int(anchor.shape[3]), int(anchor.shape[4])), n_text, (frames, height, width), n_clean_frames
+            n_reg,
+            (int(anchor.shape[3]), int(anchor.shape[4])),
+            n_text,
+            (frames, height, width),
+            n_clean_frames,
+            noised_frame_offset=chunk_offset * chunk,
         )
         positions = positions.unsqueeze(0).to(x.device)
-        key = (n_global, frames, n_clean_frames, tpf, chunk, str(x.device))
+        key = (n_global, frames, n_clean_frames, tpf, chunk, str(x.device), chunk_offset)
         mask = self._masks.get(
-            key, lambda: observed_context_mask(n_global, frames, n_clean_frames, tpf, chunk, x.device)
+            key, lambda: observed_context_mask(n_global, frames, n_clean_frames, tpf, chunk, x.device, chunk_offset)
         )
         assert isinstance(mask, SparseMask)
         out, taps = self.core(x, positions, None, mask, self.tap_blocks)
@@ -254,8 +279,8 @@ class DecoderTower(nn.Module):
         self.patch_size = tuple(tower["unpatch_factor"][1:])
         self._masks = MaskCache()
 
-    def forward_chunk_causal(self, noised: Tensor, cond: Tensor, timesteps: Tensor) -> Tensor:
-        """Return the velocity of the K noised chunks of a chunk-causal window."""
+    def forward_chunk_causal(self, noised: Tensor, cond: Tensor, timesteps: Tensor, chunk_offset: int = 0) -> Tensor:
+        """Return video velocity, retaining rotary positions from ``chunk_offset``."""
         ph, pw = self.patch_size
         kk = int(timesteps.shape[1])
         tok = self.input_projections[VIDEO](unpatch(noised, self.patch_size))
@@ -273,7 +298,12 @@ class DecoderTower(nn.Module):
         up = cond[:, :, :, None, :, None, :].expand(b, cf, h, ph, w, pw, c).reshape(b, cf * h * ph * w * pw, c)
         n_reg = self.registers.size(1)
         modulation = torch.cat([torch.zeros(b, n_reg, c, device=up.device, dtype=up.dtype), up], dim=1)
-        positions = torch.cat([torch.zeros(n_reg, dtype=torch.int64), video_positions(frames, height, width, 0)])
+        positions = torch.cat(
+            [
+                torch.zeros(n_reg, dtype=torch.int64),
+                video_positions(frames, height, width, chunk_offset * chunk * FRAME_STRIDE),
+            ]
+        )
         positions = positions.unsqueeze(0).to(x.device)
         key = (n_reg, frames, 0, tpf, chunk, str(x.device))
         mask = self._masks.get(key, lambda: observed_context_mask(n_reg, frames, 0, tpf, chunk, x.device))
@@ -299,9 +329,12 @@ class VideoBackbone(nn.Module):
         noised: Tensor,
         timesteps: Tensor,
         decode: bool = True,
+        chunk_offset: int = 0,
     ) -> BackboneOutput:
-        """Run one denoise step of a chunk-causal window of K chunks."""
-        cond, taps = self.encoder.forward_chunk_causal(text, anchor, clean, noised, timesteps)
+        """Run a denoise step on retained chunks at their original ``chunk_offset``."""
+        cond, taps = self.encoder.forward_chunk_causal(text, anchor, clean, noised, timesteps, chunk_offset)
         if not decode:
             return BackboneOutput(velocity=None, taps=taps)
-        return BackboneOutput(velocity=self.decoder.forward_chunk_causal(noised, cond, timesteps), taps=taps)
+        return BackboneOutput(
+            velocity=self.decoder.forward_chunk_causal(noised, cond, timesteps, chunk_offset), taps=taps
+        )
