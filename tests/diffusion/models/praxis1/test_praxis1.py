@@ -6,6 +6,7 @@ import hashlib
 import time
 from collections import OrderedDict
 from unittest.mock import Mock
+from unittest.mock import call as mock_call
 
 import numpy as np
 import pytest
@@ -298,8 +299,8 @@ def test_sampler_noise_grid_and_guidance():
 
 
 @pytest.mark.parametrize("depth", range(4))
-def test_sampler_denoises_only_current_chunk_and_keeps_full_window_noise(monkeypatch, depth):
-    """Guard pruning and RNG identity at the sampler's backbone/expert boundaries."""
+def test_sampler_denoises_and_draws_noise_only_for_current_chunk(monkeypatch, depth):
+    """Guard pruning and compact seeded draws at the backbone/expert boundaries."""
     lat, channels, action_dim = 6, 2, 40
     anchor = torch.zeros(1, channels, 1, 2, 2)
     taps = Mock(frames_per_chunk=lat, tokens_per_frame=4)
@@ -309,6 +310,8 @@ def test_sampler_denoises_only_current_chunk_and_keeps_full_window_noise(monkeyp
     )
     expert = Mock(side_effect=lambda _expert, _taps, _embeddings, _rope, **kw: torch.zeros_like(kw["noised_actions"]))
     monkeypatch.setattr(sampler_module, "run_expert_on_taps", expert)
+    noise = Mock(wraps=seeded_normal)
+    monkeypatch.setattr(sampler_module, "seeded_normal", noise)
     model = Praxis1Transformer(
         backbone,
         nn.Identity(),
@@ -330,8 +333,12 @@ def test_sampler_denoises_only_current_chunk_and_keeps_full_window_noise(monkeyp
     for call in expert.call_args_list:
         assert call.kwargs["n_chunks"] == 1 and call.kwargs["chunk_offset"] == depth
         torch.testing.assert_close(call.kwargs["proprio_per_chunk"], proprio[:, -1:])
-    expected_video = seeded_normal((1, channels, (depth + 1) * lat, 2, 2), 7, 0)[:, :, depth * lat :]
-    expected_actions = seeded_normal(((depth + 1) * lat, action_dim), 7, 1)[depth * lat :][None]
+    assert noise.call_args_list == [
+        mock_call((1, channels, lat, 2, 2), 7, 0),
+        mock_call((lat, action_dim), 7, 1),
+    ]
+    expected_video = seeded_normal((1, channels, lat, 2, 2), 7, 0)
+    expected_actions = seeded_normal((lat, action_dim), 7, 1)[None]
     torch.testing.assert_close(video, expected_video, rtol=0, atol=0)
     torch.testing.assert_close(actions, expected_actions, rtol=0, atol=0)
 

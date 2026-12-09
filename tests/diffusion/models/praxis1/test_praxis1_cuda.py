@@ -10,6 +10,7 @@ import torch
 from torch import Tensor
 
 from tests.helpers.mark import hardware_marks
+from vllm_omni.diffusion.models.praxis1 import praxis1_transformer as sampler_module
 from vllm_omni.diffusion.models.praxis1.action_expert import run_expert_on_taps
 from vllm_omni.diffusion.models.praxis1.praxis1_transformer import guidance_combine, seeded_normal, window_time_grid
 from vllm_omni.model_extras.praxis1 import SamplerSettings
@@ -275,6 +276,21 @@ def sample_full_window_reference(
     return (xv[:, :, d * lat :].contiguous(), xa[d * lat :].contiguous()[None])
 
 
+def match_full_window_noise(monkeypatch, model, depth):
+    """Supply the reference window's current noise to the optimized sampler."""
+    lat = model.config["chunking"]["latents_per_chunk"]
+    action_dim = model.config["action_expert"]["action_patch_dim"]
+    video = seeded_normal((1, 192, (depth + 1) * lat, *TINY_HW), 7, 0)[:, :, depth * lat :]
+    actions = seeded_normal(((depth + 1) * lat, action_dim), 7, 1)[depth * lat :]
+
+    def fixed_noise(shape, seed, salt):
+        value = (video, actions)[salt]
+        assert seed == 7 and tuple(shape) == value.shape
+        return value
+
+    monkeypatch.setattr(sampler_module, "seeded_normal", fixed_noise)
+
+
 @pytest.mark.parametrize("depth", range(4))
 @pytest.mark.parametrize("action_dim", [10, 20], ids=["droid", "yam"])
 @pytest.mark.parametrize("cfg", [(1.0, 1.0), (1.0, 4.0), (2.0, 1.0), (2.0, 4.0)])
@@ -285,6 +301,7 @@ def test_current_chunk_sampler_matches_full_window(
     model, config = build_transformer("backend", torch.float32, action_dim=action_dim)
     settings = SamplerSettings(num_steps=2, cfg_scale=cfg[0], cfg_video_scale=cfg[1])
     expected = sample(model, config, depth, settings, sampler=partial(sample_full_window_reference, model))
+    match_full_window_noise(monkeypatch, model, depth)
     noised_frames = []
     original = model.backbone.forward_chunk_causal
 
@@ -301,11 +318,12 @@ def test_current_chunk_sampler_matches_full_window(
 
 @pytest.mark.parametrize("depth", range(4))
 @pytest.mark.parametrize("action_dim", [10, 20], ids=["droid", "yam"])
-def test_bf16_current_chunk_sampler_matches_full_window(vllm_runtime, depth, action_dim):
+def test_bf16_current_chunk_sampler_matches_full_window(vllm_runtime, monkeypatch, depth, action_dim):
     """Exercise BF16 sparse kernels and random MoE routing against the original sampler."""
     model, config = build_transformer("flex", torch.bfloat16, action_dim=action_dim)
     settings = SamplerSettings(num_steps=2)
     expected = sample(model, config, depth, settings, sampler=partial(sample_full_window_reference, model))
+    match_full_window_noise(monkeypatch, model, depth)
     actual = sample(model, config, depth, settings)
     if depth == 0:
         for result, reference in zip(actual, expected):

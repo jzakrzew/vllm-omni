@@ -4,8 +4,10 @@
 
 Synthetic camera/pose observations exercise cold start, context continuation,
 video diagnostics and episode reset through the Omni engine. The DROID run is
-also checked against actions the reference implementation produced on an H100
-for the same observations. The policy is a chaotic two-step sampler in
+also checked against first-chunk actions the reference implementation produced
+on an H100 for the same observations. Continuation uses a different noise draw
+shape from that reference, so seeded continuation is checked by episode replay.
+The policy is a chaotic two-step sampler in
 bfloat16, so kernel-level rounding differences move individual targets by tens
 of millimetres even between two builds of the reference itself; the fixture
 bound is a drift guard against gross regressions, not a parity claim. Task
@@ -116,6 +118,7 @@ def test_praxis1_droid_context_reset_and_reference_drift(tmp_path):
         os.environ["PRAXIS_CHECKPOINT"], deploy, tmp_path, {**reference["sampler"], "max_context_chunks": 3}
     )
     try:
+        episode = []
         for index in range(4):
             actions, trace = _generate(
                 engine, _droid_observation(1 if index == 0 else 25), "droid", decode_video=index == 0
@@ -125,17 +128,24 @@ def test_praxis1_droid_context_reset_and_reference_drift(tmp_path):
             assert trace["seed"] == 7 + index and trace["depth"] == index
             latent = torch.as_tensor(trace["pred_video_latent"])
             assert latent.shape == (1, 192, 6, 7, 26) and torch.isfinite(latent).all()
-            drift = _drift(actions, np.asarray(reference["calls"][index], dtype=np.float32))
-            assert all(drift[key] < bound for key, bound in DRIFT_BOUNDS.items()), drift
+            episode.append(actions.copy())
             if index == 0:
-                first = actions.copy()
+                drift = _drift(actions, np.asarray(reference["calls"][0], dtype=np.float32))
+                assert all(drift[key] < bound for key, bound in DRIFT_BOUNDS.items()), drift
                 frames = torch.as_tensor(trace["pred_frames"])
                 assert frames.shape == (21, 3, 224, 832) and frames.dtype == torch.uint8
-        repeated, _ = _generate(engine, _droid_observation(1), "droid", reset=True, end_session=True)
-        np.testing.assert_array_equal(repeated, first)
+        for index, expected in enumerate(episode):
+            repeated, _ = _generate(
+                engine,
+                _droid_observation(1 if index == 0 else 25),
+                "droid",
+                reset=index == 0,
+                end_session=index == len(episode) - 1,
+            )
+            np.testing.assert_array_equal(repeated, expected)
         # A completed episode restarts even without an explicit reset.
         restarted, _ = _generate(engine, _droid_observation(1), "droid", end_session=True)
-        np.testing.assert_array_equal(restarted, first)
+        np.testing.assert_array_equal(restarted, episode[0])
     finally:
         engine.close()
 

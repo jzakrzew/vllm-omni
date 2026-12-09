@@ -7,8 +7,8 @@ Noising is ``x_t = (1 - t) * x0 + t * eps`` and the model predicts the velocity
 ``v = eps - x0``; one Euler step is ``x + (t_next - t_cur) * v`` with a negative
 step. At context depth ``d``, the window holds ``d`` observed clean chunks and
 the current noised chunk. Historical noised chunks cannot influence the current
-prediction under the chunk-causal masks and are omitted. Positions, chunk
-embeddings and initial noise retain their original full-window identities.
+prediction under the chunk-causal masks and are omitted. Positions and chunk
+embeddings retain their original full-window identities.
 """
 
 from __future__ import annotations
@@ -171,9 +171,8 @@ class Praxis1Transformer(nn.Module):
         a_dim = int(self.config["action_expert"]["action_patch_dim"])
         c, h, w = anchor.shape[1], anchor.shape[3], anchor.shape[4]
 
-        # Preserve the original CPU draw shapes before selecting the current chunk.
-        xv = seeded_normal((1, c, kk * lat, h, w), seed, VIDEO_SALT)[:, :, d * lat :].to(dev)
-        xa = seeded_normal((kk * lat, a_dim), seed, ACTION_SALT)[d * lat :].to(dev)
+        xv = seeded_normal((1, c, lat, h, w), seed, VIDEO_SALT).to(dev)
+        xa = seeded_normal((lat, a_dim), seed, ACTION_SALT).to(dev)
         ts = window_time_grid(settings.num_steps, settings.t_shift)
         anchor_m = anchor.to(dev, md)
         clean = torch.cat([z.to(dev, md) for z in cleans], dim=2) if d else None

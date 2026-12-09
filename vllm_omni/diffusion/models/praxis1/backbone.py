@@ -243,8 +243,8 @@ class EncoderTower(nn.Module):
         )
         assert isinstance(mask, SparseMask)
         out, taps = self.core(x, positions, None, mask, self.tap_blocks)
-        projected = self.output_projections[VIDEO](out.narrow(1, n_global, n_noised + n_clean))
-        cond = projected.narrow(1, 0, n_noised).view(*noised_shape[:-1], -1)
+        projected = self.output_projections[VIDEO](out.narrow(1, n_global, n_noised))
+        cond = projected.view(*noised_shape[:-1], -1)
         features = TapFeatures(
             taps=list(taps),
             embeddings=x,
